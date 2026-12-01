@@ -54,6 +54,7 @@ const (
 	KeyFailed         = KeyPrefix + "{%s}:failed"       // Total failed count by queue
 	KeyProcessedDaily = KeyPrefix + "{%s}:processed:%s" // Daily processed count: asynq:{queue}:processed:YYYY-MM-DD
 	KeyFailedDaily    = KeyPrefix + "{%s}:failed:%s"    // Daily failed count: asynq:{queue}:failed:YYYY-MM-DD
+	KeyDurations      = KeyPrefix + "{%s}:durations"    // Recent run durations of successful tasks (ms), newest first
 )
 
 // Task data fields in Redis hash (asynq-compatible)
@@ -831,6 +832,28 @@ func (r *Client) IncrementProcessed(ctx context.Context, queueName string) error
 	pipe := r.Rdb.Pipeline()
 	pipe.Incr(ctx, totalKey)
 	pipe.Incr(ctx, dailyKey)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// Run durations kept per queue: the server averages them to estimate how long a pending
+// task will wait (queue position endpoint). The list expires when the queue stops running.
+const (
+	durationSamples = 100
+	durationsTTL    = 7 * 24 * time.Hour
+)
+
+// RecordDuration stores how long a successful task ran, shared by every worker of the queue.
+func (r *Client) RecordDuration(ctx context.Context, queueName string, d time.Duration) error {
+	key := fmt.Sprintf(KeyDurations, queueName)
+	ms := d.Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	pipe := r.Rdb.Pipeline()
+	pipe.LPush(ctx, key, ms)
+	pipe.LTrim(ctx, key, 0, durationSamples-1)
+	pipe.Expire(ctx, key, durationsTTL)
 	_, err := pipe.Exec(ctx)
 	return err
 }

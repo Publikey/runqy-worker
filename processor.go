@@ -491,6 +491,7 @@ func (p *processor) processOne(ctx context.Context) {
 	}
 
 	// Process the task - try queue handler first, then fall back to type-based handler
+	started := time.Now()
 	if handler, ok := p.queueHandlers[queueName]; ok {
 		err = handler(taskCtx, task)
 	} else if p.handler != nil {
@@ -515,7 +516,14 @@ func (p *processor) processOne(ctx context.Context) {
 		}
 		p.handleError(ctx, task, queueName, err)
 	} else {
+		ran := time.Since(started)
 		p.handleSuccess(ctx, task, queueName)
+		// Feeds the server's wait-time estimate (queue position of pending tasks).
+		recCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := p.redis.recordDuration(recCtx, queueName, ran); err != nil {
+			p.logger.Error("Failed to record task duration: %v", err)
+		}
 	}
 }
 

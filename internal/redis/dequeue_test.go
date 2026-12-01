@@ -46,3 +46,27 @@ func TestDequeuePendingSinceNanoseconds(t *testing.T) {
 		t.Fatalf("PendingSince = %d, want %d (unix seconds)", task.PendingSince, enqueuedAt.Unix())
 	}
 }
+
+// Run durations are kept newest first, in milliseconds, capped and with an expiry.
+func TestRecordDuration(t *testing.T) {
+	c, mr := newTestClient(t)
+	ctx := context.Background()
+	for i := 1; i <= durationSamples+5; i++ {
+		if err := c.RecordDuration(ctx, "q.default", time.Duration(i)*time.Second); err != nil {
+			t.Fatalf("RecordDuration: %v", err)
+		}
+	}
+	got, err := c.Rdb.LRange(ctx, "asynq:{q.default}:durations", 0, -1).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != durationSamples {
+		t.Fatalf("kept %d samples, want %d", len(got), durationSamples)
+	}
+	if want := strconv.Itoa((durationSamples + 5) * 1000); got[0] != want {
+		t.Fatalf("newest sample = %s, want %s", got[0], want)
+	}
+	if ttl := mr.TTL("asynq:{q.default}:durations"); ttl != durationsTTL {
+		t.Fatalf("ttl = %v, want %v", ttl, durationsTTL)
+	}
+}
