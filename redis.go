@@ -121,6 +121,11 @@ func (r *redisClient) incrementProcessed(ctx context.Context, queueName string) 
 	return r.internal.IncrementProcessed(ctx, queueName)
 }
 
+// recordRun stores the timings of an attempt that just ended on the task hash.
+func (r *redisClient) recordRun(ctx context.Context, task *Task, queueName string, ran time.Duration, finished bool) error {
+	return r.internal.RecordRun(ctx, task.id, queueName, ran, finished)
+}
+
 // recordDuration stores a successful task's run duration for the queue.
 func (r *redisClient) recordDuration(ctx context.Context, queueName string, d time.Duration) error {
 	return r.internal.RecordDuration(ctx, queueName, d)

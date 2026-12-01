@@ -492,6 +492,7 @@ func (p *processor) processOne(ctx context.Context) {
 
 	// Process the task - try queue handler first, then fall back to type-based handler
 	started := time.Now()
+	task.startedAt = started
 	if handler, ok := p.queueHandlers[queueName]; ok {
 		err = handler(taskCtx, task)
 	} else if p.handler != nil {
@@ -587,6 +588,8 @@ func (p *processor) handlePendingTimeout(task *Task, queueName string, age time.
 		storeInRedis = state.RedisStorage
 	}
 
+	p.recordRun(ctx, task, queueName, true)
+
 	reason := fmt.Sprintf("pending timeout: waited %v before pickup", age.Truncate(time.Second))
 	if storeInRedis {
 		p.redisRetry("fail", task.id, func() error {
@@ -599,6 +602,18 @@ func (p *processor) handlePendingTimeout(task *Task, queueName string, age time.
 	}
 	if err := p.redis.incrementFailed(ctx, queueName); err != nil {
 		p.logger.Error("Failed to increment failed counter: %v", err)
+	}
+}
+
+// recordRun stores this attempt's run time on the task (best effort): the server reports it
+// with the task's other timings. finished is false when the task will be retried.
+func (p *processor) recordRun(ctx context.Context, task *Task, queueName string, finished bool) {
+	var ran time.Duration
+	if !task.startedAt.IsZero() {
+		ran = time.Since(task.startedAt)
+	}
+	if err := p.redis.recordRun(ctx, task, queueName, ran, finished); err != nil {
+		p.logger.Error("Failed to record timings of task %s: %v", task.id, err)
 	}
 }
 
@@ -616,6 +631,8 @@ func (p *processor) handleSuccess(ctx context.Context, task *Task, queueName str
 	if state, ok := p.subQueueToState[queueName]; ok {
 		storeInRedis = state.RedisStorage
 	}
+
+	p.recordRun(ctx, task, queueName, true)
 
 	if storeInRedis {
 		p.redisRetry("complete", task.id, func() error {
@@ -649,6 +666,8 @@ func (p *processor) handleError(ctx context.Context, task *Task, queueName strin
 	if state, ok := p.subQueueToState[queueName]; ok {
 		storeInRedis = state.RedisStorage
 	}
+
+	p.recordRun(ctx, task, queueName, IsSkipRetry(err) || task.retry >= task.maxRetry)
 
 	// Check for permanent failure (skip retry)
 	if IsSkipRetry(err) {

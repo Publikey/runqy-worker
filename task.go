@@ -25,6 +25,8 @@ type Task struct {
 	pendingTimeout time.Duration // -1 = absent
 	activeTimeout  time.Duration // -1 = absent
 
+	startedAt time.Time // when the handler was called for this attempt (zero: never run)
+
 	// For result writing
 	rdb     *redis.Client
 	taskKey string // The task hash key: asynq:{queue}:t:{taskID}
