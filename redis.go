@@ -2,6 +2,8 @@ package worker
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -27,10 +29,18 @@ type redisClient struct {
 
 // newRedisClient creates a new Redis client wrapper.
 func newRedisClient(rdb *goredis.Client, logger Logger) *redisClient {
-	return &redisClient{
+	c := &redisClient{
 		internal: redis.NewClient(rdb, &loggerAdapter{logger}),
 		rdb:      rdb,
 	}
+	c.internal.WorkerID = localWorkerID()
+	return c
+}
+
+// localWorkerID identifies this worker process: "<hostname>:<pid>", as in its heartbeat.
+func localWorkerID() string {
+	hostname, _ := os.Hostname()
+	return fmt.Sprintf("%s:%d", hostname, os.Getpid())
 }
 
 // dequeue attempts to dequeue a task from the given queues.
@@ -61,6 +71,7 @@ func (r *redisClient) dequeue(ctx context.Context, queues []string, leaseDuratio
 		activeTimeout:  taskData.ActiveTimeout,
 		rdb:            r.rdb,
 		taskKey:        taskData.TaskKey,
+		startedMs:      taskData.StartedMs,
 	}
 
 	return task, nil
@@ -121,9 +132,10 @@ func (r *redisClient) incrementProcessed(ctx context.Context, queueName string) 
 	return r.internal.IncrementProcessed(ctx, queueName)
 }
 
-// recordRun stores the timings of an attempt that just ended on the task hash.
-func (r *redisClient) recordRun(ctx context.Context, task *Task, queueName string, ran time.Duration, finished bool) error {
-	return r.internal.RecordRun(ctx, task.id, queueName, ran, finished)
+// recordRun stores an attempt that just ended in the task's timings and history.
+func (r *redisClient) recordRun(ctx context.Context, task *Task, queueName string, a redis.Attempt, finished bool) error {
+	a.StartedMs = task.startedMs
+	return r.internal.RecordRun(ctx, task.id, queueName, a, finished)
 }
 
 // recordDuration stores a successful task's run duration for the queue.

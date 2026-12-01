@@ -55,6 +55,7 @@ const (
 	KeyProcessedDaily = KeyPrefix + "{%s}:processed:%s" // Daily processed count: asynq:{queue}:processed:YYYY-MM-DD
 	KeyFailedDaily    = KeyPrefix + "{%s}:failed:%s"    // Daily failed count: asynq:{queue}:failed:YYYY-MM-DD
 	KeyDurations      = KeyPrefix + "{%s}:durations"    // Recent run durations of successful tasks (ms), newest first
+	KeyWaits          = KeyPrefix + "{%s}:waits"        // Recent waits in pending, newest first: "<waited ms>" or "<waited ms>:<estimated ms>"
 )
 
 // Task data fields in Redis hash (asynq-compatible)
@@ -110,6 +111,8 @@ type TaskData struct {
 	TTLArchived    time.Duration // -1 = absent
 	PendingTimeout time.Duration // -1 = absent
 	ActiveTimeout  time.Duration // -1 = absent
+	// StartedMs is when this attempt was dequeued, on the Redis clock (unix ms).
+	StartedMs int64
 }
 
 // TypedResponse is the canonical structure used to store task results.
@@ -119,6 +122,8 @@ type TypedResponse map[string]any
 type Client struct {
 	Rdb    *redis.Client
 	Logger Logger
+	// WorkerID is stamped on the tasks this client dequeues ("worker" field); may be empty.
+	WorkerID string
 }
 
 // NewClient creates a new Redis client wrapper.
@@ -411,24 +416,39 @@ func (r *Client) Dequeue(ctx context.Context, queues []string, leaseDuration tim
 	// (added to the waits of its previous attempts).
 	startedMs := serverNow.UnixMilli()
 	var waitedMs int64
+	waitSample := "" // pushed to the queue's recent waits; empty when the wait is unknown
 	if raw, err := strconv.ParseInt(data[FieldPendingSince], 10, 64); err == nil && raw > 0 {
 		if waitedMs = startedMs - UnixMillis(raw); waitedMs < 0 {
 			waitedMs = 0
+		}
+		waitSample = strconv.FormatInt(waitedMs, 10)
+		// First attempt of a task the server estimated at enqueue: keep the pair, so the
+		// server can measure how far its estimates are from reality.
+		if _, startedBefore := data[FieldFirstStartedAt]; !startedBefore {
+			if est, err := strconv.ParseInt(data[FieldEstimatedWait], 10, 64); err == nil && est >= 0 {
+				waitSample += ":" + strconv.FormatInt(est, 10)
+			}
 		}
 	}
 
 	activateScript := redis.NewScript(`
 		redis.call("LPUSH", KEYS[1], ARGV[1])
 		redis.call("ZADD", KEYS[2], ARGV[2], ARGV[1])
-		redis.call("HSET", KEYS[3], "state", ARGV[3], "started_at_ms", ARGV[4])
+		redis.call("HSET", KEYS[3], "state", ARGV[3], "started_at_ms", ARGV[4], "worker", ARGV[6])
 		redis.call("HSETNX", KEYS[3], "first_started_at_ms", ARGV[4])
 		redis.call("HINCRBY", KEYS[3], "pending_ms", ARGV[5])
 		redis.call("HDEL", KEYS[3], "pending_since")
+		if ARGV[7] ~= "" then
+			redis.call("LPUSH", KEYS[4], ARGV[7])
+			redis.call("LTRIM", KEYS[4], 0, tonumber(ARGV[8]) - 1)
+			redis.call("EXPIRE", KEYS[4], ARGV[9])
+		end
 		return 1
 	`)
 	if err := activateScript.Run(ctx, r.Rdb,
-		[]string{activeKey, leaseKey, taskKey},
-		taskID, leaseExpiration, StateActive, startedMs, waitedMs,
+		[]string{activeKey, leaseKey, taskKey, fmt.Sprintf(KeyWaits, queueName)},
+		taskID, leaseExpiration, StateActive, startedMs, waitedMs, r.WorkerID,
+		waitSample, waitSamples, int64(durationsTTL.Seconds()),
 	).Err(); err != nil {
 		r.Logger.Error("Lua activate script failed for task %s, returning to pending: %v", taskID, err)
 		// Push back to pending so another worker (or this one) can pick it up.
@@ -459,6 +479,7 @@ func (r *Client) Dequeue(ctx context.Context, queues []string, leaseDuration tim
 		TTLArchived:    parseSecondsField(data, FieldTTLArchived),
 		PendingTimeout: parseSecondsField(data, FieldPendingTimeout),
 		ActiveTimeout:  parseSecondsField(data, FieldActiveTimeout),
+		StartedMs:      startedMs,
 	}
 
 	return taskData, nil
@@ -563,7 +584,7 @@ redis.call("LREM", KEYS[1], 0, ARGV[1])
 redis.call("ZREM", KEYS[2], ARGV[1])
 redis.call("LPUSH", KEYS[3], ARGV[1])
 redis.call("HINCRBY", KEYS[4], "retried", 1)
-redis.call("HSET", KEYS[4], "state", "pending", "last_failed_at", ARGV[2])
+redis.call("HSET", KEYS[4], "state", "pending", "last_failed_at", ARGV[2], "pending_since", ARGV[3])
 return 1
 `)
 
@@ -607,7 +628,7 @@ func (r *Client) Retry(ctx context.Context, task *TaskData, queueName string, de
 	} else {
 		if err := retryImmediateCmd.Run(ctx, r.Rdb,
 			[]string{activeKey, leaseKey, pendingKey, taskKey},
-			task.ID, now.Unix(),
+			task.ID, now.Unix(), r.ServerNow(ctx).UnixNano(),
 		).Err(); err != nil {
 			return fmt.Errorf("retry-immediate script failed for task %s: %w", task.ID, err)
 		}
@@ -621,6 +642,8 @@ func (r *Client) Retry(ctx context.Context, task *TaskData, queueName string, de
 // Returns the total number of tasks forwarded.
 func (r *Client) ForwardReady(ctx context.Context, queues []string) (int, error) {
 	now := float64(time.Now().Unix())
+	// pending_since goes on the Redis clock, like the dequeue that measures the wait from it.
+	clockOffset := r.ServerNow(ctx).Sub(time.Now())
 	total := 0
 
 	// Deduplicate queue names (callers may pass repeated names)
@@ -659,7 +682,7 @@ func (r *Client) ForwardReady(ctx context.Context, queues []string) (int, error)
 			`)
 			result, err := forwardScript.Run(ctx, r.Rdb,
 				[]string{retryKey, pendingKey, taskKey},
-				taskID, StatePending, time.Now().UnixNano(), // nanoseconds, like asynq's enqueue
+				taskID, StatePending, time.Now().Add(clockOffset).UnixNano(), // nanoseconds, like asynq's enqueue
 			).Int()
 			if err != nil {
 				r.Logger.Error("ForwardReady: failed to forward task %s: %v", taskID, err)
@@ -849,12 +872,13 @@ func (r *Client) CleanupActive(ctx context.Context, taskID string, queueName str
 	return nil
 }
 
-// recordRunCmd adds an attempt's run time to the task's timings, only if the task hash still
-// exists (a task deleted while running must not be recreated).
+// recordRunCmd adds an attempt that just ended to the task's timings and history, only if
+// the task hash still exists (a task deleted while running must not be recreated).
 // KEYS[1] = taskKey
-// ARGV[1] = run time of the attempt (ms), ARGV[2] = now (unix ms), ARGV[3] = "1" when the
-// task is finished (completed or archived), "0" when it will be retried
-var recordRunCmd = redis.NewScript(`
+// ARGV[1] = run time of the attempt (ms), ARGV[2] = end of the attempt (unix ms),
+// ARGV[3] = "1" when the task is finished (completed or archived), "0" when it will be
+// retried, ARGV[4] = the attempt as a JSON object
+var recordRunCmd = redis.NewScript(luaAddAttempt + `
 if redis.call("EXISTS", KEYS[1]) == 0 then
     return 0
 end
@@ -863,24 +887,41 @@ redis.call("HSET", KEYS[1], "last_run_ms", ARGV[1])
 if ARGV[3] == "1" then
     redis.call("HSET", KEYS[1], "finished_at_ms", ARGV[2])
 end
+add_attempt(KEYS[1], ARGV[4])
 return 1
 `)
 
-// RecordRun stores the timings of an attempt that just ended on the task hash: run_ms (run
-// time summed over the attempts), last_run_ms, and finished_at_ms when the task is finished.
+// RecordRun stores an attempt that just ended on the task hash: run_ms (run time summed
+// over the attempts), last_run_ms, the attempt in the "attempts" history, and
+// finished_at_ms when the task is finished. The end is the attempt's start, taken on the
+// Redis clock at dequeue, plus its run time: no host clock is involved.
 // Call it before Complete/Fail/Retry, which set the hash's expiry.
-func (r *Client) RecordRun(ctx context.Context, taskID, queueName string, ran time.Duration, finished bool) error {
+func (r *Client) RecordRun(ctx context.Context, taskID, queueName string, a Attempt, finished bool) error {
 	final := "0"
 	if finished {
 		final = "1"
 	}
-	ms := ran.Milliseconds()
+	ms := a.Ran.Milliseconds()
 	if ms < 0 {
 		ms = 0
 	}
+	endMs := a.StartedMs + ms
+	if a.StartedMs <= 0 {
+		endMs = r.ServerNow(ctx).UnixMilli()
+	}
+	errText := a.Error
+	if len(errText) > maxAttemptError {
+		errText = strings.ToValidUTF8(errText[:maxAttemptError], "") + "…"
+	}
+	entry, err := json.Marshal(attemptEntry{
+		StartedMs: a.StartedMs, RunMs: ms, Worker: r.WorkerID, Outcome: a.Outcome, Error: errText,
+	})
+	if err != nil {
+		return err
+	}
 	return recordRunCmd.Run(ctx, r.Rdb,
 		[]string{fmt.Sprintf(KeyTask, queueName, taskID)},
-		ms, time.Now().UnixMilli(), final,
+		ms, endMs, final, string(entry),
 	).Err()
 }
 
@@ -900,8 +941,90 @@ func (r *Client) IncrementProcessed(ctx context.Context, queueName string) error
 // task will wait (queue position endpoint). The list expires when the queue stops running.
 const (
 	durationSamples = 100
+	waitSamples     = 200
 	durationsTTL    = 7 * 24 * time.Hour
 )
+
+// Timing fields of the task hash read back by the worker.
+const (
+	FieldFirstStartedAt = "first_started_at_ms" // set by the first dequeue
+	FieldEstimatedWait  = "estimated_wait_ms"   // wait the server estimated at enqueue
+)
+
+// How an attempt ended (Attempt.Outcome).
+const (
+	OutcomeCompleted      = "completed"
+	OutcomeRetry          = "retry"           // failed, will be retried
+	OutcomeFailed         = "failed"          // failed for good (archived)
+	OutcomePendingTimeout = "pending_timeout" // archived without running: waited too long
+	OutcomeLeaseExpired   = "lease_expired"   // its worker stopped renewing the lease (crash, lost connection)
+)
+
+// Attempt is one run of a task by a worker, kept in the task's history.
+type Attempt struct {
+	StartedMs int64         // when it was dequeued (Redis clock, unix ms); 0 = unknown
+	Ran       time.Duration // run time of the handler
+	Outcome   string
+	Error     string // empty on success
+}
+
+// maxAttemptError bounds the error text kept per attempt.
+const maxAttemptError = 500
+
+// attemptEntry is the JSON stored for one attempt in the task hash's "attempts" array.
+type attemptEntry struct {
+	StartedMs int64  `json:"started_at_ms,omitempty"`
+	RunMs     int64  `json:"run_ms"`
+	Worker    string `json:"worker,omitempty"`
+	Outcome   string `json:"outcome"`
+	Error     string `json:"error,omitempty"`
+}
+
+// luaAddAttempt defines add_attempt(key, entry): appends one JSON object to the task's
+// "attempts" array (at most 20 are kept; attempts_n counts them all).
+const luaAddAttempt = `
+local function add_attempt(key, entry)
+    if redis.call("HINCRBY", key, "attempts_n", 1) > 20 then
+        return
+    end
+    local raw = redis.call("HGET", key, "attempts")
+    if raw and #raw > 2 then
+        redis.call("HSET", key, "attempts", string.sub(raw, 1, -2) .. "," .. entry .. "]")
+    else
+        redis.call("HSET", key, "attempts", "[" .. entry .. "]")
+    end
+end
+`
+
+// luaRecoverTimings defines recover_timings(key, now_ms, finished): what a lease recovery
+// records for the attempt its worker never closed. The run time goes up to the recovery,
+// the only moment known; finished marks the task as over.
+const luaRecoverTimings = luaAddAttempt + `
+local function recover_timings(key, now_ms, finished)
+    if redis.call("EXISTS", key) == 0 then
+        return
+    end
+    local started = tonumber(redis.call("HGET", key, "started_at_ms"))
+    local run = 0
+    if started and tonumber(now_ms) > started then
+        run = tonumber(now_ms) - started
+    end
+    redis.call("HINCRBY", key, "run_ms", run)
+    redis.call("HSET", key, "last_run_ms", run)
+    if finished then
+        redis.call("HSET", key, "finished_at_ms", now_ms)
+    end
+    local entry = '{"run_ms":' .. string.format("%d", run) .. ',"outcome":"lease_expired"'
+    if started then
+        entry = entry .. ',"started_at_ms":' .. string.format("%d", started)
+    end
+    local worker = redis.call("HGET", key, "worker")
+    if worker and worker ~= "" and not string.find(worker, '["\\]') then
+        entry = entry .. ',"worker":"' .. worker .. '"'
+    end
+    add_attempt(key, entry .. "}")
+end
+`
 
 // RecordDuration stores how long a successful task ran, shared by every worker of the queue.
 func (r *Client) RecordDuration(ctx context.Context, queueName string, d time.Duration) error {
@@ -994,7 +1117,7 @@ func (r *Client) ListLeaseExpired(ctx context.Context, queueName string, cutoff 
 // Re-checked inside the script (the listing is not atomic with it): the lease must still
 // be expired (score <= ARGV[4], the cutoff) and the task still active. A lease renewed or
 // a task completed since the listing is left alone. Returns 1 when recovered, else 0.
-var recoverToRetryCmd = redis.NewScript(`
+var recoverToRetryCmd = redis.NewScript(luaRecoverTimings + `
 local score = redis.call("ZSCORE", KEYS[2], ARGV[1])
 if not score or tonumber(score) > tonumber(ARGV[4]) then
     return 0
@@ -1007,6 +1130,7 @@ redis.call("ZREM", KEYS[2], ARGV[1])
 redis.call("ZADD", KEYS[3], ARGV[2], ARGV[1])
 redis.call("HINCRBY", KEYS[4], "retried", 1)
 redis.call("HSET", KEYS[4], "state", "retry", "error_msg", "lease expired", "last_failed_at", ARGV[3])
+recover_timings(KEYS[4], ARGV[5], false)
 return 1
 `)
 
@@ -1023,7 +1147,7 @@ func (r *Client) RecoverToRetry(ctx context.Context, task *TaskData, queueName s
 
 	n, err := recoverToRetryCmd.Run(ctx, r.Rdb,
 		[]string{activeKey, leaseKey, retryKey, taskKey},
-		task.ID, retryAt, now.Unix(), cutoff.Unix(),
+		task.ID, retryAt, now.Unix(), cutoff.Unix(), r.ServerNow(ctx).UnixMilli(),
 	).Int()
 	if err != nil {
 		return false, fmt.Errorf("recover-to-retry script failed for task %s: %w", task.ID, err)
@@ -1033,7 +1157,7 @@ func (r *Client) RecoverToRetry(ctx context.Context, task *TaskData, queueName s
 
 // recoverToArchiveCmd atomically removes from active/lease and archives a task, with the
 // same re-check as recoverToRetryCmd (ARGV[4] = cutoff). Returns 1 when archived, else 0.
-var recoverToArchiveCmd = redis.NewScript(`
+var recoverToArchiveCmd = redis.NewScript(luaRecoverTimings + `
 local score = redis.call("ZSCORE", KEYS[2], ARGV[1])
 if not score or tonumber(score) > tonumber(ARGV[4]) then
     return 0
@@ -1045,6 +1169,7 @@ end
 redis.call("ZREM", KEYS[2], ARGV[1])
 redis.call("ZADD", KEYS[3], ARGV[2], ARGV[1])
 redis.call("HSET", KEYS[4], "state", "archived", "error_msg", "lease expired: max retries exceeded", "last_failed_at", ARGV[2])
+recover_timings(KEYS[4], ARGV[5], true)
 return 1
 `)
 
@@ -1060,7 +1185,7 @@ func (r *Client) RecoverToArchive(ctx context.Context, task *TaskData, queueName
 
 	n, err := recoverToArchiveCmd.Run(ctx, r.Rdb,
 		[]string{activeKey, leaseKey, archivedKey, taskKey},
-		task.ID, now, "", cutoff.Unix(),
+		task.ID, now, "", cutoff.Unix(), r.ServerNow(ctx).UnixMilli(),
 	).Int()
 	if err != nil {
 		return false, fmt.Errorf("recover-to-archive script failed for task %s: %w", task.ID, err)
@@ -1130,7 +1255,7 @@ local removed = redis.call("LREM", KEYS[1], 0, ARGV[1])
 if removed > 0 then
     redis.call("ZREM", KEYS[2], ARGV[1])
     redis.call("LPUSH", KEYS[3], ARGV[1])
-    redis.call("HSET", KEYS[4], "state", "pending")
+    redis.call("HSET", KEYS[4], "state", "pending", "pending_since", ARGV[2])
 end
 return removed
 `)
@@ -1146,7 +1271,7 @@ func (r *Client) RequeueActive(ctx context.Context, taskID, queueName string) (i
 
 	removed, err := requeueActiveCmd.Run(ctx, r.Rdb,
 		[]string{activeKey, leaseKey, pendingKey, taskKey},
-		taskID,
+		taskID, r.ServerNow(ctx).UnixNano(), // nanoseconds, like asynq's enqueue
 	).Int()
 	if err != nil {
 		return 0, fmt.Errorf("requeue-active script failed for task %s: %w", taskID, err)

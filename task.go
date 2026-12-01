@@ -26,6 +26,7 @@ type Task struct {
 	activeTimeout  time.Duration // -1 = absent
 
 	startedAt time.Time // when the handler was called for this attempt (zero: never run)
+	startedMs int64     // when the attempt was dequeued, on the Redis clock (unix ms)
 
 	// For result writing
 	rdb     *redis.Client
