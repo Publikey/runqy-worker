@@ -1,24 +1,26 @@
 package worker
 
-import "fmt"
+import (
+	"errors"
+
+	"github.com/publikey/runqy-worker/internal/handler"
+)
 
 // SkipRetryError signals that the task should fail permanently without retry.
 // Use this for errors where retrying would not help (e.g., invalid input, 4xx HTTP responses).
-type SkipRetryError struct {
-	Reason string
-}
-
-func (e *SkipRetryError) Error() string {
-	return fmt.Sprintf("permanent failure: %s", e.Reason)
-}
+//
+// It is the type the built-in handlers return for a task that answered an error with
+// "retry": false. The two used to be distinct types, so IsSkipRetry never recognised
+// those errors and every failure was retried.
+type SkipRetryError = handler.SkipRetryError
 
 // NewSkipRetryError creates a new SkipRetryError.
 func NewSkipRetryError(reason string) *SkipRetryError {
-	return &SkipRetryError{Reason: reason}
+	return handler.NewSkipRetryError(reason)
 }
 
-// IsSkipRetry checks if an error is a SkipRetryError.
+// IsSkipRetry checks if an error is, or wraps, a SkipRetryError.
 func IsSkipRetry(err error) bool {
-	_, ok := err.(*SkipRetryError)
-	return ok
+	var skip *SkipRetryError
+	return errors.As(err, &skip)
 }
