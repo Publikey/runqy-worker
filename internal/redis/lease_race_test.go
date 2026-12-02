@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -136,5 +137,42 @@ func TestLeaseUsesServerClock(t *testing.T) {
 	}
 	if want := float64(server.Add(2 * time.Minute).Unix()); score != want {
 		t.Fatalf("lease score = %v, want %v (Redis clock + lease)", score, want)
+	}
+}
+
+// A recovered attempt is closed in the timings and the history: its worker never did it.
+func TestRecoveryRecordsTheLostAttempt(t *testing.T) {
+	for _, archive := range []bool{false, true} {
+		c, task := dequeueRaceTask(t)
+		ctx := context.Background()
+		key := "asynq:{q.default}:t:t1"
+		c.Rdb.HSet(ctx, key, "worker", "dead:1", "started_at_ms", time.Now().Add(-90*time.Second).UnixMilli())
+
+		var ok bool
+		var err error
+		if archive {
+			ok, err = c.RecoverToArchive(ctx, task, raceQueue, time.Now().Add(time.Hour))
+		} else {
+			ok, err = c.RecoverToRetry(ctx, task, raceQueue, time.Minute, time.Now().Add(time.Hour))
+		}
+		if err != nil || !ok {
+			t.Fatalf("recover(archive=%v) = %v, %v", archive, ok, err)
+		}
+		run, _ := c.Rdb.HGet(ctx, key, "run_ms").Int64()
+		if run < 88000 || run > 95000 {
+			t.Fatalf("archive=%v: run_ms = %d, want about 90000", archive, run)
+		}
+		var attempts []attemptEntry
+		raw, _ := c.Rdb.HGet(ctx, key, "attempts").Result()
+		if err := json.Unmarshal([]byte(raw), &attempts); err != nil || len(attempts) != 1 {
+			t.Fatalf("attempts %q: %v", raw, err)
+		}
+		if attempts[0].Outcome != OutcomeLeaseExpired || attempts[0].Worker != "dead:1" || attempts[0].RunMs != run {
+			t.Fatalf("attempt = %+v", attempts[0])
+		}
+		finished, _ := c.Rdb.HExists(ctx, key, "finished_at_ms").Result()
+		if finished != archive {
+			t.Fatalf("archive=%v: finished_at_ms present = %v", archive, finished)
+		}
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"sync"
 	"time"
 
@@ -39,9 +38,7 @@ type heartbeat struct {
 // newHeartbeat creates a new heartbeat sender.
 // initialStatus should be "bootstrapping" or "running".
 func newHeartbeat(rdb *redis.Client, cfg Config, queueStates map[string]*QueueState, initialStatus string) *heartbeat {
-	hostname, _ := os.Hostname()
-	pid := os.Getpid()
-	workerID := fmt.Sprintf("%s:%d", hostname, pid)
+	workerID := localWorkerID()
 
 	if initialStatus == "" {
 		initialStatus = "running"

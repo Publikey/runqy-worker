@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	internalredis "github.com/publikey/runqy-worker/internal/redis"
 )
 
 // processor handles dequeuing and executing tasks.
@@ -491,6 +493,8 @@ func (p *processor) processOne(ctx context.Context) {
 	}
 
 	// Process the task - try queue handler first, then fall back to type-based handler
+	started := time.Now()
+	task.startedAt = started
 	if handler, ok := p.queueHandlers[queueName]; ok {
 		err = handler(taskCtx, task)
 	} else if p.handler != nil {
@@ -515,7 +519,14 @@ func (p *processor) processOne(ctx context.Context) {
 		}
 		p.handleError(ctx, task, queueName, err)
 	} else {
+		ran := time.Since(started)
 		p.handleSuccess(ctx, task, queueName)
+		// Feeds the server's wait-time estimate (queue position of pending tasks).
+		recCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := p.redis.recordDuration(recCtx, queueName, ran); err != nil {
+			p.logger.Error("Failed to record task duration: %v", err)
+		}
 	}
 }
 
@@ -580,6 +591,8 @@ func (p *processor) handlePendingTimeout(task *Task, queueName string, age time.
 	}
 
 	reason := fmt.Sprintf("pending timeout: waited %v before pickup", age.Truncate(time.Second))
+	p.recordRun(ctx, task, queueName, internalredis.OutcomePendingTimeout, reason, true)
+
 	if storeInRedis {
 		p.redisRetry("fail", task.id, func() error {
 			return p.redis.fail(ctx, task, queueName, reason, p.ttlArchived(task))
@@ -591,6 +604,18 @@ func (p *processor) handlePendingTimeout(task *Task, queueName string, age time.
 	}
 	if err := p.redis.incrementFailed(ctx, queueName); err != nil {
 		p.logger.Error("Failed to increment failed counter: %v", err)
+	}
+}
+
+// recordRun stores this attempt in the task's timings and history (best effort): the
+// server reports them with the task. finished is false when the task will be retried.
+func (p *processor) recordRun(ctx context.Context, task *Task, queueName, outcome, errText string, finished bool) {
+	a := internalredis.Attempt{Outcome: outcome, Error: errText}
+	if !task.startedAt.IsZero() {
+		a.Ran = time.Since(task.startedAt)
+	}
+	if err := p.redis.recordRun(ctx, task, queueName, a, finished); err != nil {
+		p.logger.Error("Failed to record timings of task %s: %v", task.id, err)
 	}
 }
 
@@ -608,6 +633,8 @@ func (p *processor) handleSuccess(ctx context.Context, task *Task, queueName str
 	if state, ok := p.subQueueToState[queueName]; ok {
 		storeInRedis = state.RedisStorage
 	}
+
+	p.recordRun(ctx, task, queueName, internalredis.OutcomeCompleted, "", true)
 
 	if storeInRedis {
 		p.redisRetry("complete", task.id, func() error {
@@ -640,6 +667,12 @@ func (p *processor) handleError(ctx context.Context, task *Task, queueName strin
 	storeInRedis := true
 	if state, ok := p.subQueueToState[queueName]; ok {
 		storeInRedis = state.RedisStorage
+	}
+
+	if IsSkipRetry(err) || task.retry >= task.maxRetry {
+		p.recordRun(ctx, task, queueName, internalredis.OutcomeFailed, err.Error(), true)
+	} else {
+		p.recordRun(ctx, task, queueName, internalredis.OutcomeRetry, err.Error(), false)
 	}
 
 	// Check for permanent failure (skip retry)
